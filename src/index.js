@@ -1,23 +1,22 @@
 // dsh-chameleon workbench-session-delete: delete-session capability (Host half).
 //
 // Deletes one session end-to-end on the host:
-//   POST /__chameleon/session/delete  - HTTP endpoint for the client button
-//   workbench_session_delete          - model tool for edit mode
+//   GET  /__chameleon/session/ping    liveness probe for the installed plugin
+//   POST /__chameleon/session/delete  {"sessionId": "..."} removes one session
+//   workbench_session_delete          model tool with the same operation
 //
-// Deletion steps, kept consistent with the LIVE storage services so the
+// Deletion steps, kept consistent with the LIVE services of dsh 0.2.2 so the
 // in-memory state and the on-disk units stay in sync (no "resurrected"
 // session after the next periodic flush):
-//   1. refuse while a live agent owns the session (ctx.agents.get(id));
-//   2. flush a live session so dispose-time teardown has no pending writes;
-//   3. remove the persisted log dir  ~/.dsh/sessions/<slug>/<id>/ for both id
+//   1. stop the Agent that owns the session (cancel + bounded idle wait);
+//   2. flush a live session so disposal has no pending writes;
+//   3. detach it from the in-memory SessionStore entry;
+//   4. remove the persisted log dir  ~/.dsh/sessions/<slug>/<id>/  for both id
 //      spellings (raw uuid and `session-` prefixed);
-//   4. drop the projection-cache row (storageDomain 'session_projcache',
+//   5. drop the projection-cache row (storageDomain 'session_projcache',
 //      table 'sessions');
-//   5. only after the log is confirmed gone, remove the workspace accounting
-//      (domain 'workspace': sessionIds arrays + global.archivedSessionIds).
-//
-// The client reloads after a successful delete, so the fresh session list is
-// re-fetched from the host (session-query reads the persisted dirs).
+//   6. only after the log is confirmed gone, remove the workspace accounting
+//      (domain 'workspace': sessionIds arrays + global archived/pinned sets).
 //
 // ESM module format (cordis bundle rule): named exports apply/inject/name.
 // All registrations belong to the plugin fiber (ctx.effect / disposers).
@@ -30,7 +29,9 @@ const name = 'chameleon-session-delete'
 // Only `tools` is a hard dependency; webServer is optional (see apply).
 const inject = ['tools']
 
-const SESSION_ID_RE = /^(session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const ROUTE_PING = '/__chameleon/session/ping'
+const ROUTE_DELETE = '/__chameleon/session/delete'
+const SESSION_ID_RE = /^(?:session-)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 class DeleteError extends Error {
   constructor(message, status) {
@@ -39,7 +40,11 @@ class DeleteError extends Error {
   }
 }
 
-// --- path helpers ------------------------------------------------------------
+// --- helpers ----------------------------------------------------------------
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
 
 function dshHome() {
   return process.env.DSH_HOME || path.join(os.homedir(), '.dsh')
@@ -50,271 +55,314 @@ function sessionsRoot() {
 }
 
 // Session ids may appear in two spellings in different stores: the raw id
-// (`<uuid>`) and the prefixed form (`session-<uuid>`).  The on-disk JSONL
-// backend encodes the exact session id, while older/workspace/projcache rows
-// can carry either spelling.  Return every unique spelling we should clean up.
-function sessionIdVariants(sessionId) {
-  const variants = new Set([sessionId])
-  if (sessionId.startsWith('session-')) {
-    variants.add(sessionId.slice('session-'.length))
-  } else if (SESSION_ID_RE.test(sessionId)) {
-    variants.add(`session-${sessionId}`)
-  }
-  return [...variants]
+// (`<uuid>`) and the prefixed form (`session-<uuid>`). Return every unique
+// spelling that should be cleaned up.
+function idVariants(sessionId) {
+  const set = new Set([sessionId])
+  if (sessionId.startsWith('session-')) set.add(sessionId.slice('session-'.length))
+  else set.add(`session-${sessionId}`)
+  return [...set]
 }
 
-// Locate ~/.dsh/sessions/<slug>/<sessionId>/ by scanning every slug dir, so
-// the workspace-path encoding never has to be re-derived here.  Returns every
-// matching directory (both id spellings, if both exist).
+// Locate ~/.dsh/sessions/<slug>/<sessionId>/ by scanning every slug dir, so the
+// workspace-path encoding never has to be re-derived here.
 function findSessionDirs(sessionId) {
-  const root = sessionsRoot()
-  const variants = sessionIdVariants(sessionId)
-  let entries = []
+  let entries
   try {
-    entries = fs.readdirSync(root, { withFileTypes: true })
+    entries = fs.readdirSync(sessionsRoot(), { withFileTypes: true })
   } catch {
     return []
   }
+  const variants = idVariants(sessionId)
   const found = []
-  for (const e of entries) {
-    if (!e.isDirectory()) continue
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue
     for (const variant of variants) {
-      const candidate = path.join(root, e.name, variant)
+      const candidate = path.join(sessionsRoot(), entry.name, variant)
       try {
         if (fs.statSync(candidate).isDirectory() && !found.includes(candidate)) found.push(candidate)
-      } catch { /* keep scanning */ }
+      } catch {
+        /* keep scanning */
+      }
     }
   }
   return found
 }
 
-// Remove every on-disk session directory for both id spellings.
 function removeSessionDirs(sessionId) {
-  const dirs = findSessionDirs(sessionId)
-  for (const dir of dirs) {
-    fs.rmSync(dir, { recursive: true, force: true })
-  }
-  return dirs.length > 0
-}
-
-// --- live storage mutation (memory + disk stay consistent) -------------------
-
-// Remove the session from the projection-cache domain and (optionally) the
-// workspace accounting domain. Uses the opened domain facilities (the
-// authoritative in-memory state) so the periodic flush can never re-publish a
-// stale row.  All id spellings are cleaned because projcache/workspace rows
-// may use either the raw uuid or the `session-` prefixed form.
-// Domain API: storageDomain.get(name) -> domain with .table(name) (KvTable:
-// get/put/delete/entries) and .global (handle with get/set).
-async function stripStorageDomains(ctx, sessionId, { workspace = true } = {}) {
-  const sd = ctx.get('storageDomain')
-  if (!sd) return { projRemoved: false, workspaceRemoved: false }
-  const variants = sessionIdVariants(sessionId)
-  let projRemoved = false
-  let workspaceRemoved = false
-
-  const proj = sd.get('session_projcache')
-  if (proj && typeof proj.table === 'function') {
+  let removed = false
+  for (const dir of findSessionDirs(sessionId)) {
     try {
-      const sessions = proj.table('sessions')
-      for (const variant of variants) {
-        if (sessions.get(variant) !== undefined) {
-          await sessions.delete(variant)
-          projRemoved = true
-        }
-      }
-    } catch { /* unit closed or table absent: nothing to clean */ }
-  }
-
-  if (workspace) {
-    const ws = sd.get('workspace')
-    if (ws && typeof ws.table === 'function') {
-      try {
-        const workspaces = ws.table('workspaces')
-        for (const [wid, rec] of workspaces.entries()) {
-          if (rec && Array.isArray(rec.sessionIds) && variants.some((v) => rec.sessionIds.includes(v))) {
-            await workspaces.put(wid, {
-              ...rec,
-              sessionIds: rec.sessionIds.filter((x) => !variants.includes(x)),
-            })
-            workspaceRemoved = true
-          }
-        }
-      } catch { /* unit closed or table absent */ }
-      try {
-        const g = ws.global
-        if (g && typeof g.get === 'function' && typeof g.set === 'function') {
-          const state = g.get()
-          if (state && Array.isArray(state.archivedSessionIds) && variants.some((v) => state.archivedSessionIds.includes(v))) {
-            await g.set({ ...state, archivedSessionIds: state.archivedSessionIds.filter((x) => !variants.includes(x)) })
-            workspaceRemoved = true
-          }
-        }
-      } catch { /* no global slot or unit closed */ }
+      fs.rmSync(dir, { recursive: true, force: true })
+      removed = true
+    } catch {
+      /* reported by the caller through findSessionDirs */
     }
   }
-
-  return { projRemoved, workspaceRemoved }
+  return removed
 }
 
-// --- core delete --------------------------------------------------------------
+// Read a Host service without making it a hard dependency of the plugin.
+function service(ctx, key) {
+  try {
+    if (typeof ctx.get === 'function') {
+      const value = ctx.get(key)
+      if (value !== undefined) return value
+    }
+  } catch {
+    /* not available in this composition */
+  }
+  try {
+    return ctx[key]
+  } catch {
+    return undefined
+  }
+}
 
-// Stop a live agent (cancel the active turn, wait for quiescence) before its
-// session is deleted. Cancel causes surface in the log as a user-cancel; the
-// wait is time-boxed so a stuck driver never blocks the deletion.
-async function stopAgentIfRunning(ctx, sessionId) {
-  const agents = ctx.get('agents')
+// --- live host state ----------------------------------------------------------
+
+async function stopAgent(ctx, sessionId) {
+  const agents = service(ctx, 'agents')
   if (!agents || typeof agents.get !== 'function') return false
-  const agent = agents.get(sessionId)
-  if (!agent) return false
-  if (typeof agent.cancel === 'function') {
-    try { agent.cancel({ kind: 'user' }) } catch { /* agent may already be settling */ }
+  let stopped = false
+  for (const variant of idVariants(sessionId)) {
+    const agent = agents.get(variant)
+    if (!agent) continue
+    if (typeof agent.cancel === 'function') {
+      try {
+        agent.cancel({ kind: 'user' })
+        stopped = true
+      } catch {
+        /* agent may already be settling */
+      }
+    }
+    if (typeof agent.whenIdle === 'function') {
+      try {
+        await Promise.race([agent.whenIdle(), delay(15000)])
+      } catch {
+        /* proceed with deletion anyway */
+      }
+    }
   }
-  if (typeof agent.whenIdle === 'function') {
-    try {
-      await Promise.race([
-        agent.whenIdle(),
-        new Promise((resolve) => setTimeout(resolve, 15000)),
-      ])
-    } catch { /* ignore: proceed with deletion anyway */ }
-  }
-  return true
+  return stopped
 }
 
-// Flush a live session before detaching it.  The persistence layer flushes on
-// session/disposed; flushing here first drains any pending writes while the
-// session is still alive, so the later dispose has nothing to re-create after
-// we delete the on-disk log.
-async function flushSessionIfLive(ctx, sessionId) {
-  const sessions = ctx.get('sessions')
+async function flushSession(ctx, sessionId) {
+  const sessions = service(ctx, 'sessions')
   if (!sessions || typeof sessions.get !== 'function') return false
   let flushed = false
-  for (const variant of sessionIdVariants(sessionId)) {
+  for (const variant of idVariants(sessionId)) {
     const session = sessions.get(variant)
     if (!session) continue
     if (typeof sessions.flush === 'function') {
       try {
         await sessions.flush(session)
         flushed = true
-      } catch { /* ignore: deletion proceeds and removes the log anyway */ }
+      } catch {
+        /* ignore: deletion removes the log anyway */
+      }
     }
   }
   return flushed
 }
 
-// Remove the session from the in-memory store so host session lists stop
-// returning it and no flush can re-materialize its files. The store has no
-// public remove API; detachEntered is the store's own teardown path (deletes
-// the entry and emits session/disposed). Try every id spelling defensively.
-function detachLiveSession(ctx, sessionId) {
-  const sessions = ctx.get('sessions')
+function hasLiveSession(ctx, sessionId) {
+  const sessions = service(ctx, 'sessions')
+  if (!sessions || typeof sessions.get !== 'function') return false
+  for (const variant of idVariants(sessionId)) {
+    try {
+      if (sessions.get(variant)) return true
+    } catch {
+      /* treat an unreadable store as not live */
+    }
+  }
+  return false
+}
+
+// dsh 0.2.2 has no public removal for a session this plugin does not own: the
+// store and its detach path are TypeScript-private members. They are ordinary
+// properties at runtime, which is how the store is asked to drop the entry
+// (equivalent to the shipped dispose path). Returns false when not live.
+function detachSession(ctx, sessionId) {
+  const sessions = service(ctx, 'sessions')
   if (!sessions) return false
+  const store = sessions.store
+  if (!store || typeof store.get !== 'function') return false
   let detached = false
-  try {
-    const store = sessions.store
-    for (const variant of sessionIdVariants(sessionId)) {
-      const entry = store && typeof store.get === 'function' ? store.get(variant) : undefined
-      if (entry === undefined) continue
+  for (const variant of idVariants(sessionId)) {
+    let entry
+    try {
+      entry = store.get(variant)
+    } catch {
+      continue
+    }
+    if (!entry) continue
+    try {
       if (typeof sessions.detachEntered === 'function') {
         sessions.detachEntered(entry)
         detached = true
-      } else if (store && typeof store.delete === 'function') {
+      } else if (typeof store.delete === 'function') {
         store.delete(variant)
-        if (sessions.attachments && entry.session && typeof sessions.attachments.delete === 'function') {
-          sessions.attachments.delete(entry.session)
-        }
         detached = true
       }
+    } catch {
+      /* keep trying the other spelling */
     }
-  } catch { /* ignore */ }
+  }
   return detached
 }
 
+async function stripProjcache(ctx, sessionId) {
+  const storage = service(ctx, 'storageDomain')
+  if (!storage || typeof storage.get !== 'function') return false
+  let removed = false
+  for (const variant of idVariants(sessionId)) {
+    try {
+      const domain = storage.get('session_projcache')
+      if (!domain || typeof domain.table !== 'function') return removed
+      const table = domain.table('sessions')
+      if (!table || typeof table.get !== 'function' || typeof table.delete !== 'function') return removed
+      if (table.get(variant) === undefined) continue
+      await table.delete(variant)
+      removed = true
+    } catch {
+      /* unit closed or table absent */
+    }
+  }
+  return removed
+}
+
+async function stripWorkspace(ctx, sessionId) {
+  const storage = service(ctx, 'storageDomain')
+  if (!storage || typeof storage.get !== 'function') return false
+  let domain
+  try {
+    domain = storage.get('workspace')
+  } catch {
+    return false
+  }
+  if (!domain) return false
+  const variants = new Set(idVariants(sessionId))
+  let removed = false
+
+  try {
+    const table = domain.table('workspaces')
+    for (const [workspaceId, record] of table.entries()) {
+      if (!record || !Array.isArray(record.sessionIds)) continue
+      const next = record.sessionIds.filter((id) => !variants.has(id))
+      if (next.length === record.sessionIds.length) continue
+      await table.put(workspaceId, { ...record, sessionIds: next })
+      removed = true
+    }
+  } catch {
+    /* unit closed or table absent */
+  }
+
+  try {
+    const global = domain.global
+    if (global && typeof global.get === 'function' && typeof global.set === 'function') {
+      const state = global.get()
+      if (state && typeof state === 'object') {
+        let changed = false
+        const patch = { ...state }
+        for (const key of ['archivedSessionIds', 'pinnedSessionIds']) {
+          const list = state[key]
+          if (!Array.isArray(list)) continue
+          const next = list.filter((id) => !variants.has(id))
+          if (next.length !== list.length) {
+            patch[key] = next
+            changed = true
+          }
+        }
+        if (changed) {
+          await global.set(patch)
+          removed = true
+        }
+      }
+    }
+  } catch {
+    /* no global slot or unit closed */
+  }
+
+  return removed
+}
+
+// --- core delete --------------------------------------------------------------
+
 async function deleteSessionCore(ctx, sessionId) {
-  if (!SESSION_ID_RE.test(sessionId)) {
-    throw new DeleteError(`invalid session id: ${sessionId}`, 400)
-  }
-  const stopped = await stopAgentIfRunning(ctx, sessionId)
-  await flushSessionIfLive(ctx, sessionId)
-  const detached = detachLiveSession(ctx, sessionId)
+  if (!SESSION_ID_RE.test(sessionId)) throw new DeleteError(`invalid session id: ${sessionId}`, 400)
 
-  // Remove every on-disk log directory first.  If the filesystem refuses, fail
-  // before touching workspace accounting so a half-deleted session cannot fall
-  // out of its group into "Ungrouped".
-  const firstDirRemoved = removeSessionDirs(sessionId)
+  const liveBefore = hasLiveSession(ctx, sessionId)
+  const stopped = await stopAgent(ctx, sessionId)
+  const flushed = await flushSession(ctx, sessionId)
+  const detached = detachSession(ctx, sessionId)
 
-  // Remove projection rows now (they are not the grouping authority), then
-  // sweep again: the dispose path may have been mid-flight and could have
-  // re-created a directory after the first removal.
-  const projStorage = await stripStorageDomains(ctx, sessionId, { workspace: false })
-  const secondDirRemoved = removeSessionDirs(sessionId)
-  await new Promise((resolve) => setImmediate(resolve))
-  const thirdDirRemoved = removeSessionDirs(sessionId)
-
-  const remainingDirs = findSessionDirs(sessionId)
-  if (remainingDirs.length > 0) {
-    throw new DeleteError(`session files could not be fully removed: ${remainingDirs.join(', ')}`, 500)
+  // A session owned by another live consumer keeps its writer; deleting its
+  // files underneath would let a later flush recreate them, so refuse instead
+  // of half-deleting it.
+  if (liveBefore && !detached) {
+    throw new DeleteError(`session ${sessionId} is open in this app; open another session and retry`, 409)
   }
 
-  // Only after the log is confirmed gone do we detach the session from its
-  // workspace/archive accounting.
-  const workspaceStorage = await stripStorageDomains(ctx, sessionId, { workspace: true })
-  const dirRemoved = firstDirRemoved || secondDirRemoved || thirdDirRemoved
-  const projRemoved = projStorage.projRemoved || workspaceStorage.projRemoved
-  const workspaceRemoved = workspaceStorage.workspaceRemoved
-  if (!dirRemoved && !projRemoved && !workspaceRemoved) {
+  // Disposal hooks (persistence close, final projection checkpoint) settle here
+  // so they cannot recreate what is deleted next.
+  await delay(300)
+
+  if (hasLiveSession(ctx, sessionId)) {
+    throw new DeleteError(`session ${sessionId} is still open; open another session and retry`, 409)
+  }
+
+  let dirRemoved = false
+  let projRemoved = false
+
+  // Sweep several times: a late disposal write may recreate the log directory
+  // or the cached projection row just after the first removal.
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    if (removeSessionDirs(sessionId)) dirRemoved = true
+    if (await stripProjcache(ctx, sessionId)) projRemoved = true
+    if (findSessionDirs(sessionId).length === 0) break
+    await delay(250)
+  }
+
+  const remaining = findSessionDirs(sessionId)
+  if (remaining.length > 0) {
+    throw new DeleteError(`session files could not be removed: ${remaining.join(', ')}`, 500)
+  }
+
+  // Grouping authority goes last: a half-deleted session must not detach from
+  // its workspace before its log is gone.
+  const workspaceRemoved = await stripWorkspace(ctx, sessionId)
+
+  if (!dirRemoved && !projRemoved && !workspaceRemoved && !detached && !flushed && !stopped) {
     throw new DeleteError(`session not found: ${sessionId}`, 404)
   }
-  return { stopped, detached, dirRemoved, projRemoved, workspaceRemoved }
+
+  return {
+    stopped,
+    detached,
+    flushed,
+    dirRemoved,
+    projRemoved,
+    workspaceRemoved,
+  }
 }
 
-// --- session list (for sidebar menu title -> id matching) ----------------------
+// --- http plumbing ------------------------------------------------------------
 
-// Lightweight {sessionId, title, running} list from the projection cache
-// (authoritative titles) plus the live agent registry. The client sidebar
-// menu item matches the row title against this list so it can open the
-// delete dialog for the right session WITHOUT switching to it.
-async function listSessions(ctx) {
-  const agents = ctx.get('agents')
-  const sd = ctx.get('storageDomain')
-  const out = []
-  if (!sd) return out
-  const proj = sd.get('session_projcache')
-  if (!proj || typeof proj.table !== 'function') return out
-  try {
-    const sessions = proj.table('sessions')
-    for (const [id, rec] of sessions.entries()) {
-      if (!rec || typeof rec !== 'object') continue
-      const rows = rec.rows && typeof rec.rows === 'object' ? rec.rows : {}
-      const titleRow = rows.title && rows.title.val
-      const identity = rec.identity && typeof rec.identity === 'object' ? rec.identity : {}
-      out.push({
-        sessionId: id,
-        title: typeof titleRow === 'string' ? titleRow : null,
-        createdAt: typeof identity.createdAt === 'number' ? identity.createdAt : null,
-        running: !!(agents && typeof agents.get === 'function' && agents.get(id)),
-      })
-    }
-  } catch { /* unit closed or table absent */ }
-  return out
-}
-
-// --- http helpers -------------------------------------------------------------
-
-function sendJson(res, status, obj) {
-  const body = JSON.stringify(obj)
-  res.writeHead(status, {
-    'content-type': 'application/json; charset=utf-8',
-    'content-length': Buffer.byteLength(body),
-  })
+function sendJson(res, status, payload) {
+  const body = JSON.stringify(payload)
+  res.statusCode = status
+  res.setHeader('content-type', 'application/json; charset=utf-8')
+  res.setHeader('content-length', Buffer.byteLength(body))
+  res.setHeader('cache-control', 'no-store')
   res.end(body)
 }
 
-function readBody(req) {
+function readJsonBody(req) {
   return new Promise((resolve, reject) => {
     let data = ''
-    req.on('data', (d) => {
-      data += d
+    req.on('data', (chunk) => {
+      data += chunk
       if (data.length > 1e6) req.destroy()
     })
     req.on('end', () => resolve(data))
@@ -323,76 +371,87 @@ function readBody(req) {
   })
 }
 
+function sameOrigin(webServer, req) {
+  const origin = req.headers.origin
+  if (!origin) return true // non-browser caller on the loopback listener
+  if (typeof webServer.getOrigin !== 'function') return true
+  let expected
+  try {
+    expected = webServer.getOrigin()
+  } catch {
+    return true
+  }
+  return !expected || origin === expected
+}
+
 // --- plugin -------------------------------------------------------------------
-// webServer is OPTIONAL (a terminal-only profile has no web surface): the
-// HTTP endpoint registers when the service exists or appears later
-// (ctx.inject child), while the tool registers unconditionally — so the
-// plugin never hangs waiting on a service a profile will never provide.
 
 function apply(ctx) {
-  function registerHttp(host, targetCtx) {
-    targetCtx.effect(() => host.register({
+  // webServer is OPTIONAL (a terminal-only profile has no web surface): the
+  // routes register when the service exists, while the tool registers
+  // unconditionally, so the plugin never waits on a service a profile will
+  // never provide.
+  ctx.inject(['webServer'], (sub) => {
+    const webServer = sub.webServer
+
+    sub.effect(() => webServer.register({
       kind: 'exact',
-      path: '/__chameleon/session/list',
-      handler: async (req, res) => {
-        if (req.method !== 'GET') {
-          sendJson(res, 405, { error: 'method not allowed' })
+      path: ROUTE_PING,
+      handler: (req, res) => {
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          sendJson(res, 405, { ok: false, error: 'method not allowed' })
           return
         }
-        try {
-          sendJson(res, 200, { ok: true, sessions: await listSessions(ctx) })
-        } catch (e) {
-          sendJson(res, 500, { error: e.message })
-        }
+        sendJson(res, 200, { ok: true, plugin: name })
       },
-    }))
+    }), 'session-delete: ping route')
 
-    targetCtx.effect(() => host.register({
+    sub.effect(() => webServer.register({
       kind: 'exact',
-      path: '/__chameleon/session/delete',
+      path: ROUTE_DELETE,
       handler: async (req, res) => {
+        // No CORS preflight is answered and a JSON body is required, so a
+        // cross-origin page cannot reach this route.
+        if (req.method === 'OPTIONS') {
+          res.statusCode = 405
+          res.end()
+          return
+        }
         if (req.method !== 'POST') {
-          sendJson(res, 405, { error: 'method not allowed' })
+          sendJson(res, 405, { ok: false, error: 'method not allowed' })
+          return
+        }
+        if (!sameOrigin(webServer, req)) {
+          sendJson(res, 403, { ok: false, error: 'origin not allowed' })
           return
         }
         let args = {}
         try {
-          const body = await readBody(req)
+          const body = await readJsonBody(req)
           if (body) args = JSON.parse(body)
         } catch {
-          sendJson(res, 400, { error: 'bad json body' })
+          sendJson(res, 400, { ok: false, error: 'bad json body' })
           return
         }
         const sessionId = String(args.sessionId || '').trim()
         if (!sessionId) {
-          sendJson(res, 400, { error: 'sessionId required' })
+          sendJson(res, 400, { ok: false, error: 'sessionId required' })
           return
         }
         try {
           const result = await deleteSessionCore(ctx, sessionId)
           sendJson(res, 200, { ok: true, removed: [sessionId], ...result })
-        } catch (e) {
-          const status = e instanceof DeleteError && e.status ? e.status : 500
-          sendJson(res, status, { error: e.message })
+        } catch (error) {
+          const status = error instanceof DeleteError && error.status ? error.status : 500
+          sendJson(res, status, { ok: false, error: error && error.message ? error.message : String(error) })
         }
       },
-    }))
-  }
-
-  const ws = ctx.get('webServer')
-  if (ws !== undefined) {
-    registerHttp(ws, ctx)
-  } else {
-    // Register the route once a web surface appears (never in terminal-only
-    // profiles); the child fiber is torn down with this plugin's context.
-    ctx.inject(['webServer'], (sub) => {
-      registerHttp(sub.webServer, sub)
-    })
-  }
+    }), 'session-delete: delete route')
+  })
 
   ctx.tools.register(defineTool({
     name: 'workbench_session_delete',
-    description: 'Permanently delete one session of this workbench: stops the agent if it is running (cancel + quiescence), then removes its persisted log, projection-cache row and workspace accounting. After deletion the client reloads; the edit-mode caller should verify with workbench_status or the session list.',
+    description: 'Permanently delete one session of this workbench: stops the agent if it is running (cancel + quiescence), then removes its persisted log, projection-cache row and workspace accounting. This cannot be undone; use it only when the user asked to delete that exact session.',
     parameters: {
       sessionId: {
         type: 'string',
@@ -402,20 +461,27 @@ function apply(ctx) {
     },
     output: {
       schema: { type: 'string' },
-      render(_args, value) { return [{ type: 'text', text: value }] },
+      render(_args, value) {
+        return [{ type: 'text', text: value }]
+      },
     },
-    async execute(args) {
+    async execute(args, exec) {
       const sessionId = String(args.sessionId || '').trim()
+      const selfId = exec && exec.agent && exec.agent.session ? exec.agent.session.id : undefined
+      if (selfId && idVariants(selfId).includes(sessionId)) {
+        return 'refused: a session cannot delete itself while its own turn is running. Delete it from the conversation header or the sidebar session menu instead.'
+      }
       try {
         const result = await deleteSessionCore(ctx, sessionId)
         return [
           `deleted: ${sessionId}`,
-          `log dir removed: ${result.dirRemoved}`,
+          `agent stopped: ${result.stopped}`,
+          `log removed: ${result.dirRemoved}`,
           `projection row removed: ${result.projRemoved}`,
           `workspace accounting removed: ${result.workspaceRemoved}`,
         ].join('\n')
-      } catch (e) {
-        return `delete failed: ${e.message}`
+      } catch (error) {
+        return `delete failed: ${error && error.message ? error.message : String(error)}`
       }
     },
   }))
